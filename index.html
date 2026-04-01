@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Olho Amigo Pro - Enquadramento + Leitura Limpa</title>
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+    <style>
+        body { margin: 0; background: #000; color: #fff; font-family: sans-serif; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+        #video { width: 100%; height: 50%; object-fit: cover; border-bottom: 6px solid #ffcc00; }
+        .controls { flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 20px; gap: 15px; }
+        .btn-principal { width: 100%; height: 120px; background: #ffcc00; color: #000; border: none; border-radius: 25px; font-size: 2.2rem; font-weight: bold; }
+        #status { font-size: 1.3rem; text-align: center; color: #ffcc00; min-height: 3.5em; font-weight: bold; }
+    </style>
+</head>
+<body>
+
+    <video id="video" autoplay playsinline></video>
+    
+    <div class="controls">
+        <div id="status">Iniciando guia...</div>
+        <button class="btn-principal" onclick="processarLeitura()">LER AGORA</button>
+    </div>
+
+    <canvas id="canvas" style="display:none;"></canvas>
+
+    <script>
+        const video = document.getElementById('video');
+        const statusTxt = document.getElementById('status');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        let guiaAtivo = true;
+        let ultimaInstrucao = "";
+
+        function falar(texto, forcar = false) {
+            // Evita repetir a mesma instrução de enquadramento toda hora, a menos que seja a leitura real
+            if (!forcar && texto === ultimaInstrucao) return;
+            
+            window.speechSynthesis.cancel();
+            const msg = new SpeechSynthesisUtterance(texto);
+            msg.lang = 'pt-BR';
+            window.speechSynthesis.speak(msg);
+            statusTxt.innerText = texto;
+            ultimaInstrucao = texto;
+        }
+
+        async function iniciar() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { facingMode: "environment", width: { ideal: 1920 } } 
+                });
+                video.srcObject = stream;
+                falar("Guia de enquadramento ativado. Aponte para o papel.");
+                requestAnimationFrame(analisarEnquadramento); 
+            } catch (e) { falar("Erro na câmera."); }
+        }
+
+        // --- SISTEMA DE VIGIA (ENQUADRAMENTO) ---
+        function analisarEnquadramento() {
+            if (!guiaAtivo) {
+                requestAnimationFrame(analisarEnquadramento);
+                return;
+            }
+
+            // Analisamos um frame pequeno para não travar o celular
+            const tempCanvas = document.createElement('canvas');
+            tempCanvas.width = 160;
+            tempCanvas.height = 120;
+            const tempCtx = tempCanvas.getContext('2d');
+            tempCtx.drawImage(video, 0, 0, 160, 120);
+            
+            const data = tempCtx.getImageData(0, 0, 160, 120).data;
+            let pontosClaros = 0;
+            let xMedio = 0;
+
+            for (let i = 0; i < data.length; i += 4) {
+                const brilho = (data[i] + data[i+1] + data[i+2]) / 3;
+                if (brilho > 170) { 
+                    pontosClaros++;
+                    xMedio += (i / 4) % 160;
+                }
+            }
+
+            const areaPapel = (pontosClaros / (160 * 120)) * 100;
+            
+            if (pontosClaros > 50) {
+                xMedio /= pontosClaros;
+                if (areaPapel < 15) falar("Aproxime mais o telemóvel.");
+                else if (areaPapel > 85) falar("Afaste um pouco.");
+                else if (xMedio < 55) falar("Mova para a esquerda.");
+                else if (xMedio > 105) falar("Mova para a direita.");
+                else falar("Posição correta. Pode ler.");
+            } else {
+                falar("Papel não detetado.");
+            }
+
+            // Repete a análise a cada 2 segundos para não sobrecarregar
+            setTimeout(() => requestAnimationFrame(analisarEnquadramento), 2000);
+        }
+
+        // --- SISTEMA DE LEITURA (OCR) ---
+        async function processarLeitura() {
+            guiaAtivo = false; // Pausa o guia para o OCR trabalhar
+            falar("A processar. Mantenha fixo.", true);
+
+            setTimeout(async () => {
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+                
+                // Filtro de limpeza extrema (Preto e Branco)
+                ctx.drawImage(video, 0, 0);
+                const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                const d = imageData.data;
+                for (let i = 0; i < d.length; i += 4) {
+                    const b = (d[i] + d[i+1] + d[i+2]) / 3;
+                    const v = (b < 128) ? 0 : 255;
+                    d[i] = d[i+1] = d[i+2] = v;
+                }
+                ctx.putImageData(imageData, 0, 0);
+
+                try {
+                    const worker = await Tesseract.createWorker('por');
+                    const { data } = await worker.recognize(canvas.toDataURL());
+                    
+                    let texto = data.text.replace(/[^a-zA-Z0-9áàâãéèêíïóôõúûçÁÀÂÃÉÈÊÍÏÓÔÕÚÛÇ.,\s]/g, '').trim();
+
+                    if (data.confidence < 45 && texto.length > 5) {
+                        falar("Não consigo entender. O papel poderá estar invertido.", true);
+                    } else if (texto.length > 3) {
+                        falar("O texto diz: " + texto, true);
+                    } else {
+                        falar("Texto não reconhecido. Tente novamente.", true);
+                    }
+                    
+                    await worker.terminate();
+                } catch (err) {
+                    falar("Erro no sistema de leitura.", true);
+                }
+
+                // Espera 5 segundos após ler e volta a ajudar no enquadramento
+                setTimeout(() => { guiaAtivo = true; }, 5000);
+            }, 1000);
+        }
+
+        window.onload = iniciar;
+    </script>
+</body>
+</html>
